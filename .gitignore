@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.pyc
+
+# Sortie de psql
+resultats.txt
+
+# Fichiers temporaires LaTeX
+*.aux
+*.log
+*.out
+*.toc
+*.synctex.gz
+
+# Sources LaTeX
+latex/
