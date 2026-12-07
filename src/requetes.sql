@@ -4,190 +4,166 @@
 -- Exécution : psql -f requetes.sql
 -- ============================================================================
 
--- Petite fonction d'aide utilisée plus bas : pour une filière (n'importe quel
--- niveau), elle renvoie la filière de niveau 1 (« BTS », « Licence »...).
--- Elle remonte l'arbre avec une requête récursive.
-CREATE OR REPLACE FUNCTION filiere_racine(id INT) RETURNS TEXT AS $$
-    WITH RECURSIVE montee AS (
-        SELECT id_filiere, libelle, id_parent FROM Filiere WHERE id_filiere = id
-        UNION ALL
-        SELECT p.id_filiere, p.libelle, p.id_parent
-        FROM Filiere p JOIN montee m ON p.id_filiere = m.id_parent
-    )
-    SELECT libelle FROM montee WHERE id_parent IS NULL;
-$$ LANGUAGE sql STABLE;
+-- Une vue pour ne pas réécrire les mêmes jointures dans chaque requête :
+-- pour chaque formation, son type (BTS, Licence...), sa filière, son nom,
+-- son établissement, son département, son académie et son parcours.
+-- L'arbre des filières a toujours 3 niveaux : 3 jointures suffisent.
+CREATE OR REPLACE VIEW VueFormation AS
+SELECT f.code_formation,
+       f1.libelle AS type,          -- niveau 1 : BTS, Licence, CPGE...
+       f2.libelle AS filiere,       -- niveau 2 : BTS - Production...
+       f3.libelle AS formation,     -- niveau 3 : Droit, Informatique...
+       e.nom      AS etablissement,
+       e.statut,
+       d.id_zone  AS id_departement,
+       d.nom      AS departement,
+       a.nom      AS academie,
+       f.detail                     -- précision : parcours, double licence...
+FROM Formation f
+JOIN Filiere f3      ON f3.id_filiere = f.id_filiere
+JOIN Filiere f2      ON f2.id_filiere = f3.id_parent
+JOIN Filiere f1      ON f1.id_filiere = f2.id_parent
+JOIN Etablissement e ON e.uai = f.uai
+JOIN Zone d          ON d.id_zone = e.id_zone       -- département
+JOIN Zone a          ON a.id_zone = d.id_parent;    -- académie
 
 
 -- ============================================================================
 -- A. JOINTURES
 -- ============================================================================
 
--- Q1. Quelles sont les 10 formations les plus demandées en 2025 ?
---     (jointure de 5 tables)
-SELECT c.voeux_total, fi.libelle AS filiere, e.nom AS etablissement,
-       d.nom AS departement, c.capacite
+-- Q1. Quelles formations reçoivent le plus de vœux en 2025 ?
+SELECT fi.libelle AS formation, e.nom AS etablissement,
+       c.voeux_total AS voeux, c.capacite AS places
 FROM Campagne c
-JOIN Formation f      ON f.code_formation = c.code_formation
-JOIN Filiere fi       ON fi.id_filiere = f.id_filiere
-JOIN Etablissement e  ON e.uai = f.uai
-JOIN Zone d           ON d.id_zone = e.id_zone
+JOIN Formation f     ON f.code_formation = c.code_formation
+JOIN Filiere fi      ON fi.id_filiere = f.id_filiere
+JOIN Etablissement e ON e.uai = f.uai
 WHERE c.session = 2025
 ORDER BY c.voeux_total DESC
 LIMIT 10;
 
--- Q2. Quels départements n'ont aucune classe préparatoire (CPGE) en 2025 ?
---     (jointure EXTERNE : on garde les départements sans correspondance)
-WITH departements_avec_cpge AS (
-    SELECT DISTINCT e.id_zone
-    FROM Formation f
-    JOIN Campagne c      ON c.code_formation = f.code_formation AND c.session = 2025
-    JOIN Etablissement e ON e.uai = f.uai
-    JOIN Filiere f3      ON f3.id_filiere = f.id_filiere      -- niveau 3
-    JOIN Filiere f2      ON f2.id_filiere = f3.id_parent      -- niveau 2
-    JOIN Filiere f1      ON f1.id_filiere = f2.id_parent      -- niveau 1
-    WHERE f1.libelle = 'CPGE'
-)
-SELECT d.code_dep, d.nom
+-- Q2. Quels départements n'ont ni licence ni BUT d'informatique ?
+--     (aucune formation intitulée « Informatique »)
+--     (jointure externe : un département sans formation d'informatique
+--      garde une ligne, avec des NULL à droite)
+SELECT d.nom AS departement
 FROM Zone d
-LEFT JOIN departements_avec_cpge x ON x.id_zone = d.id_zone
+LEFT JOIN VueFormation v ON v.id_departement = d.id_zone
+                        AND v.formation = 'Informatique'
 WHERE d.niveau = 'departement'
-  AND x.id_zone IS NULL
-ORDER BY d.code_dep;
+  AND v.code_formation IS NULL
+ORDER BY d.nom;
 
--- Q3. Combien de formations ouvertes en 2025 n'existaient pas en 2020,
---     par grande filière ?
---     (jointure EXTERNE de la table Campagne avec elle-même)
-SELECT filiere_racine(f.id_filiere) AS filiere,
-       COUNT(*) AS nouvelles_formations
+-- Q3. Combien de formations de 2025 n'existaient pas en 2020 ?
+--     (jointure externe de Campagne avec elle-même)
+SELECT v.type, COUNT(*) AS nouvelles
 FROM Campagne c25
-JOIN Formation f ON f.code_formation = c25.code_formation
-LEFT JOIN Campagne c20
-       ON c20.code_formation = c25.code_formation AND c20.session = 2020
+JOIN VueFormation v    ON v.code_formation = c25.code_formation
+LEFT JOIN Campagne c20 ON c20.code_formation = c25.code_formation
+                      AND c20.session = 2020
 WHERE c25.session = 2025
   AND c20.code_formation IS NULL
-GROUP BY filiere
-ORDER BY nouvelles_formations DESC;
+GROUP BY v.type
+ORDER BY nouvelles DESC;
 
 
 -- ============================================================================
--- B. AGRÉGATIONS (GROUP BY / HAVING)
+-- B. AGRÉGATS (GROUP BY / HAVING)
 -- ============================================================================
 
--- Q4. Quelles filières (niveau 2) sont les plus sélectives en 2025 ?
---     Taux de proposition = propositions envoyées / candidats.
---     On ne garde que les filières d'au moins 30 formations.
-SELECT f2.libelle AS filiere,
-       COUNT(*) AS nb_formations,
-       SUM(c.voeux_total) AS candidats,
-       SUM(c.propositions) AS propositions,
+-- Q4. Quel type de formation est le plus difficile d'accès en 2025 ?
+--     Taux de proposition = propositions reçues / vœux envoyés.
+SELECT v.type,
+       COUNT(*) AS formations,
        ROUND(100.0 * SUM(c.propositions) / SUM(c.voeux_total), 1) AS taux_proposition
 FROM Campagne c
-JOIN Formation f ON f.code_formation = c.code_formation
-JOIN Filiere f3  ON f3.id_filiere = f.id_filiere
-JOIN Filiere f2  ON f2.id_filiere = f3.id_parent
+JOIN VueFormation v ON v.code_formation = c.code_formation
 WHERE c.session = 2025
-GROUP BY f2.libelle
-HAVING COUNT(*) >= 30
-ORDER BY taux_proposition
-LIMIT 10;
+GROUP BY v.type
+ORDER BY taux_proposition;
 
--- Q5. Dans quelles filières (niveau 2) les femmes représentent-elles
---     moins de 25 % des admis en 2025 ?
-SELECT f2.libelle AS filiere,
+-- Q5. Les filles et les garçons choisissent-ils les mêmes formations ?
+--     Part de femmes parmi les admis 2025, formations d'au moins 3 000 admis.
+SELECT v.formation,
        SUM(c.admis) AS admis,
        ROUND(100.0 * SUM(c.admis_femmes) / SUM(c.admis), 1) AS pct_femmes
 FROM Campagne c
-JOIN Formation f ON f.code_formation = c.code_formation
-JOIN Filiere f3  ON f3.id_filiere = f.id_filiere
-JOIN Filiere f2  ON f2.id_filiere = f3.id_parent
+JOIN VueFormation v ON v.code_formation = c.code_formation
 WHERE c.session = 2025
-GROUP BY f2.libelle
-HAVING SUM(c.admis) >= 1000
-   AND SUM(c.admis_femmes) < 0.25 * SUM(c.admis)
+GROUP BY v.formation
+HAVING SUM(c.admis) >= 3000
 ORDER BY pct_femmes;
 
 
 -- ============================================================================
--- C. REQUÊTES IMBRIQUÉES (WITH, EXISTS, CASE, sous-requêtes)
+-- C. SOUS-REQUÊTES (sous-requête, WITH, NOT EXISTS, CASE)
 -- ============================================================================
 
--- Q6. Quelles académies ont une part de boursiers parmi leurs admis
---     inférieure à la moyenne nationale (2025) ?
---     (sous-requête dans le HAVING)
-SELECT a.nom AS academie,
-       ROUND(100.0 * SUM(c.admis_boursiers) / SUM(c.admis_neobac), 1) AS pct_boursiers
+-- Q6. Quelles académies admettent peu de bacheliers locaux
+--     (qui ont passé leur bac dans la même académie) ?
+--     Part des admis venant de la même académie, comparée à la moyenne
+--     nationale calculée par la sous-requête.
+SELECT v.academie,
+       ROUND(100.0 * SUM(c.admis_meme_academie) / SUM(c.admis_neobac)) AS pct_locaux
 FROM Campagne c
-JOIN Formation f     ON f.code_formation = c.code_formation
-JOIN Etablissement e ON e.uai = f.uai
-JOIN Zone d          ON d.id_zone = e.id_zone       -- département
-JOIN Zone a          ON a.id_zone = d.id_parent     -- académie
+JOIN VueFormation v ON v.code_formation = c.code_formation
 WHERE c.session = 2025
-GROUP BY a.nom
-HAVING SUM(c.admis_boursiers)::numeric / SUM(c.admis_neobac) <
-       (SELECT SUM(admis_boursiers)::numeric / SUM(admis_neobac)
-        FROM Campagne WHERE session = 2025)
-ORDER BY pct_boursiers;
+GROUP BY v.academie
+HAVING 1.0 * SUM(c.admis_meme_academie) / SUM(c.admis_neobac)
+     < (SELECT 1.0 * SUM(admis_meme_academie) / SUM(admis_neobac)
+        FROM Campagne
+        WHERE session = 2025)
+ORDER BY pct_locaux;
 
--- Q7. Comment la demande a-t-elle évolué entre 2020 et 2025
---     pour chaque grande filière ?   (deux sous-requêtes WITH)
-WITH demande AS (
-    SELECT filiere_racine(f.id_filiere) AS filiere, c.session,
-           SUM(c.voeux_total) AS voeux
+-- Q7. Quelles formations ont gagné ou perdu des vœux depuis 2020 ?
+--     (WITH : on calcule les totaux une fois, puis on les utilise deux fois)
+WITH voeux AS (
+    SELECT v.type, c.session, SUM(c.voeux_total) AS total
     FROM Campagne c
-    JOIN Formation f ON f.code_formation = c.code_formation
-    WHERE c.session IN (2020, 2025)
-    GROUP BY 1, 2
-),
-comparaison AS (
-    SELECT filiere,
-           SUM(voeux) FILTER (WHERE session = 2020) AS voeux_2020,
-           SUM(voeux) FILTER (WHERE session = 2025) AS voeux_2025
-    FROM demande
-    GROUP BY filiere
+    JOIN VueFormation v ON v.code_formation = c.code_formation
+    GROUP BY v.type, c.session
 )
-SELECT filiere, voeux_2020, voeux_2025,
-       ROUND(100.0 * (voeux_2025 - voeux_2020) / voeux_2020, 1) AS evolution_pct
-FROM comparaison
-WHERE voeux_2020 > 0 AND voeux_2025 IS NOT NULL   -- le DUT a disparu en 2021
+SELECT a.type,
+       a.total AS voeux_2020,
+       b.total AS voeux_2025,
+       ROUND(100.0 * (b.total - a.total) / a.total) AS evolution_pct
+FROM voeux a
+JOIN voeux b ON b.type = a.type
+WHERE a.session = 2020
+  AND b.session = 2025
 ORDER BY evolution_pct DESC;
 
--- Q8. Quels établissements (au moins 5 formations en 2025) n'ont admis
---     AUCUN bachelier professionnel en 2025 ?   (NOT EXISTS)
-SELECT e.nom, e.statut, COUNT(*) AS nb_formations
+-- Q8. Quels établissements n'ont jamais admis un seul bachelier pro ?
+--     (NOT EXISTS : la sous-requête dépend de e.uai, elle est corrélée)
+SELECT e.nom, e.statut, COUNT(*) AS formations
 FROM Etablissement e
 JOIN Formation f ON f.uai = e.uai
-JOIN Campagne c  ON c.code_formation = f.code_formation AND c.session = 2025
 WHERE NOT EXISTS (
-    SELECT 1
+    SELECT *
     FROM Formation f2
     JOIN ParBac p ON p.code_formation = f2.code_formation
     WHERE f2.uai = e.uai
-      AND p.session = 2025
       AND p.code_bac = 'P'
       AND p.admis > 0
 )
 GROUP BY e.uai, e.nom, e.statut
-HAVING COUNT(*) >= 5
-ORDER BY nb_formations DESC
+ORDER BY formations DESC
 LIMIT 10;
 
--- Q9. Répartition des formations 2025 par niveau de sélectivité,
---     selon le statut (public / privé)   (CASE)
-SELECT CASE
-           WHEN e.statut = 'Public' THEN 'Public'
-           ELSE 'Privé'
+-- Q9. Le public est-il plus sélectif que le privé ?
+--     (CASE : on range chaque formation 2025 dans une catégorie)
+SELECT CASE WHEN v.statut = 'Public' THEN 'Public'
+            ELSE 'Privé'
        END AS statut,
-       CASE
-           WHEN c.propositions < 0.2 * c.voeux_total THEN '1. très sélective (< 20 %)'
-           WHEN c.propositions < 0.5 * c.voeux_total THEN '2. sélective (20-50 %)'
-           WHEN c.propositions < c.voeux_total       THEN '3. peu sélective (50-100 %)'
-           ELSE '4. tout le monde reçoit une proposition'
+       CASE WHEN c.propositions < 0.2 * c.voeux_total THEN '1. très sélective'
+            WHEN c.propositions < 0.5 * c.voeux_total THEN '2. sélective'
+            ELSE '3. peu sélective'
        END AS selectivite,
-       COUNT(*) AS nb_formations
+       COUNT(*) AS formations
 FROM Campagne c
-JOIN Formation f     ON f.code_formation = c.code_formation
-JOIN Etablissement e ON e.uai = f.uai
-WHERE c.session = 2025 AND c.voeux_total > 0
+JOIN VueFormation v ON v.code_formation = c.code_formation
+WHERE c.session = 2025
 GROUP BY 1, 2
 ORDER BY 1, 2;
 
@@ -196,103 +172,90 @@ ORDER BY 1, 2;
 -- D. FONCTIONS FENÊTRE
 -- ============================================================================
 
--- Q10. Quelles sont les 3 formations les plus demandées de chaque académie
---      en 2025 ?   (RANK ... OVER PARTITION BY)
-SELECT academie, rang, voeux_total, filiere, etablissement
+-- Q10. Où se classe la licence d'informatique de notre université
+--      (Université Sorbonne Paris Nord, Villetaneuse) en 2025 ?
+--      (RANK classe les 65 licences d'informatique par vœux ; le filtre sur
+--       le rang se fait à l'extérieur, après le calcul du classement)
+SELECT rang, etablissement, detail, voeux
 FROM (
-    SELECT a.nom AS academie, fi.libelle AS filiere, e.nom AS etablissement,
-           c.voeux_total,
-           RANK() OVER (PARTITION BY a.id_zone ORDER BY c.voeux_total DESC) AS rang
+    SELECT v.etablissement, v.detail, c.voeux_total AS voeux,
+           RANK() OVER (ORDER BY c.voeux_total DESC) AS rang
     FROM Campagne c
-    JOIN Formation f     ON f.code_formation = c.code_formation
-    JOIN Filiere fi      ON fi.id_filiere = f.id_filiere
-    JOIN Etablissement e ON e.uai = f.uai
-    JOIN Zone d          ON d.id_zone = e.id_zone
-    JOIN Zone a          ON a.id_zone = d.id_parent
+    JOIN VueFormation v ON v.code_formation = c.code_formation
     WHERE c.session = 2025
+      AND v.type = 'Licence'
+      AND v.formation = 'Informatique'
 ) t
-WHERE rang <= 3
-ORDER BY academie, rang;
+WHERE rang <= 5
+   OR etablissement = 'Université Sorbonne Paris Nord'
+ORDER BY rang;
 
--- Q11. Comment le nombre de vœux évolue-t-il d'une année sur l'autre
---      pour chaque grande filière ?   (LAG)
-WITH par_annee AS (
-    SELECT filiere_racine(f.id_filiere) AS filiere, c.session,
-           SUM(c.voeux_total) AS voeux
-    FROM Campagne c
-    JOIN Formation f ON f.code_formation = c.code_formation
-    GROUP BY 1, 2
-)
-SELECT filiere, session, voeux,
-       voeux - LAG(voeux) OVER w AS variation,
-       ROUND(100.0 * (voeux - LAG(voeux) OVER w) / LAG(voeux) OVER w, 1) AS variation_pct
-FROM par_annee
-WINDOW w AS (PARTITION BY filiere ORDER BY session)
-ORDER BY filiere, session;
+-- Q11. La demande pour notre licence d'informatique augmente-t-elle ?   (LAG : la valeur de l'année d'avant)
+SELECT c.session, c.voeux_total AS voeux, c.capacite AS places,
+       c.voeux_total - LAG(c.voeux_total) OVER (ORDER BY c.session) AS variation
+FROM Campagne c
+JOIN VueFormation v ON v.code_formation = c.code_formation
+WHERE v.etablissement = 'Université Sorbonne Paris Nord'
+  AND v.formation = 'Informatique'
+  AND v.detail IS NULL            -- la licence simple, pas la double licence
+ORDER BY c.session;
 
--- Q12. Pour chaque grande filière, quelle part des admis néo-bacheliers
---      a eu chaque mention au bac en 2025 ?   (SUM ... OVER PARTITION BY)
-SELECT filiere, mention, admis,
-       ROUND(100.0 * admis / SUM(admis) OVER (PARTITION BY filiere), 1) AS pct
+-- Q12. Quelle mention au bac ont les admis, selon la formation ?
+--      Répartition des admis 2025 par mention, pour chaque type de formation.
+--      (SUM OVER : total du type, sans regrouper les lignes)
+SELECT type, mention, admis,
+       ROUND(100.0 * admis / SUM(admis) OVER (PARTITION BY type)) AS pct
 FROM (
-    SELECT filiere_racine(f.id_filiere) AS filiere, m.libelle AS mention, m.rang,
-           SUM(am.admis) AS admis
+    SELECT v.type, m.libelle AS mention, m.rang, SUM(am.admis) AS admis
     FROM AdmisMention am
-    JOIN Mention m   ON m.code_mention = am.code_mention
-    JOIN Formation f ON f.code_formation = am.code_formation
+    JOIN Mention m      ON m.code_mention = am.code_mention
+    JOIN VueFormation v ON v.code_formation = am.code_formation
     WHERE am.session = 2025
-    GROUP BY 1, 2, 3
+    GROUP BY v.type, m.libelle, m.rang
 ) t
-ORDER BY filiere, rang;
+ORDER BY type, rang;
 
 
 -- ============================================================================
 -- E. REQUÊTES RÉCURSIVES
 -- ============================================================================
 
--- Q13. Combien d'admis en 2025 dans chaque branche de la filière « Licence » ?
---      La récursion part des branches juste sous « Licence » et descend
---      l'arbre ; chaque sous-filière garde le nom de sa branche.
-WITH RECURSIVE arbre AS (
-    -- départ : les branches juste sous « Licence »
-    SELECT b.id_filiere, b.libelle AS branche
-    FROM Filiere b
-    JOIN Filiere l ON l.id_filiere = b.id_parent
-    WHERE l.niveau = 1 AND l.libelle = 'Licence'
+-- Q13. Dans quels types de formation peut-on étudier l'informatique ?
+--      On part des filières dont le nom contient « informatique » et on
+--      remonte l'arbre jusqu'à la racine, en construisant le chemin.
+WITH RECURSIVE montee AS (
+    SELECT id_filiere, id_parent, libelle AS chemin
+    FROM Filiere
+    WHERE libelle ILIKE '%informatique%'
     UNION ALL
-    -- étape : on descend, en gardant le nom de la branche
-    SELECT f.id_filiere, a.branche
-    FROM Filiere f
-    JOIN arbre a ON f.id_parent = a.id_filiere
+    SELECT p.id_filiere, p.id_parent, p.libelle || ' > ' || m.chemin
+    FROM Filiere p
+    JOIN montee m ON p.id_filiere = m.id_parent
 )
-SELECT a.branche, SUM(c.admis) AS admis_2025
-FROM arbre a
-JOIN Formation fo ON fo.id_filiere = a.id_filiere
-JOIN Campagne c   ON c.code_formation = fo.code_formation
-                 AND c.session = 2025
-GROUP BY a.branche
-ORDER BY admis_2025 DESC;
+SELECT chemin
+FROM montee
+WHERE id_parent IS NULL     -- on ne garde que les chemins complets
+ORDER BY chemin;
 
--- Q14. Combien d'admis en 2025 dans chaque région, en cumulant tous ses
---      départements ?   (récursion sur l'arbre géographique)
+-- Q14. Combien d'admis en 2025 dans chaque région ?
+--      On descend de chaque région à ses académies, puis à ses départements,
+--      en gardant l'identifiant de la région de départ.
 WITH RECURSIVE descendants AS (
-    -- point de départ : chaque région est sa propre « racine »
     SELECT id_zone AS region, id_zone, niveau
-    FROM Zone WHERE niveau = 'region'
+    FROM Zone
+    WHERE niveau = 'region'
     UNION ALL
-    -- étape : on ajoute les enfants (académies, puis départements)
     SELECT d.region, z.id_zone, z.niveau
-    FROM Zone z JOIN descendants d ON z.id_parent = d.id_zone
+    FROM Zone z
+    JOIN descendants d ON z.id_parent = d.id_zone
 )
-SELECT r.nom AS region,
-       COUNT(DISTINCT f.code_formation) AS formations,
-       SUM(c.admis) AS admis_2025
+SELECT r.nom AS region, SUM(c.admis) AS admis_2025
 FROM descendants d
 JOIN Zone r          ON r.id_zone = d.region
 JOIN Etablissement e ON e.id_zone = d.id_zone
 JOIN Formation f     ON f.uai = e.uai
-JOIN Campagne c      ON c.code_formation = f.code_formation AND c.session = 2025
-WHERE d.niveau = 'departement'
+JOIN Campagne c      ON c.code_formation = f.code_formation
+WHERE c.session = 2025
 GROUP BY r.nom
 ORDER BY admis_2025 DESC;
 
@@ -301,15 +264,17 @@ ORDER BY admis_2025 DESC;
 -- F. JSONB
 -- ============================================================================
 
--- Q15. Quels groupes de classement les formations utilisent-elles en 2025,
---      et jusqu'à quel rang ont-elles appelé les candidats en moyenne ?
---      (on « déplie » le tableau JSONB avec jsonb_array_elements)
-SELECT g ->> 'groupe' AS groupe,
-       COUNT(*) AS nb_formations,
-       ROUND(AVG((g ->> 'rang_dernier_appele')::int)) AS rang_moyen_dernier_appele
+-- Q15. En BUT Informatique, quel rang avait le dernier appelé ?
+--      (jsonb_array_elements fait une ligne par groupe de classement,
+--       ->> lit un champ)
+SELECT v.etablissement, c.voeux_total AS voeux,
+       g ->> 'groupe' AS groupe,
+       g ->> 'rang_dernier_appele' AS dernier_appele
 FROM Campagne c
-CROSS JOIN LATERAL jsonb_array_elements(c.groupes) AS g
+JOIN VueFormation v ON v.code_formation = c.code_formation
+CROSS JOIN jsonb_array_elements(c.groupes) AS g
 WHERE c.session = 2025
-GROUP BY g ->> 'groupe'
-HAVING COUNT(*) >= 100
-ORDER BY nb_formations DESC;
+  AND v.type = 'BUT'
+  AND v.formation = 'Informatique'
+ORDER BY c.voeux_total DESC
+LIMIT 10;
